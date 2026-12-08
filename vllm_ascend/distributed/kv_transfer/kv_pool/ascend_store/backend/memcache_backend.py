@@ -1,11 +1,18 @@
 # Standard
 import hashlib
+import importlib
+import importlib.util
 import json
 import os
+import pkgutil
+import sys
 import threading
 import time
+from collections.abc import Mapping
 from copy import copy
+from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -92,6 +99,120 @@ def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
                     # Keep first-match semantics for regular device_sdma lazy initialization.
                     return protocol
     return protocol
+
+
+@dataclass(frozen=True)
+class MemcacheTransportLayerSpec:
+    """Declarative capability strategy for one Memcache transport protocol layer."""
+
+    layer: str
+    host_only: bool = False
+    supports_lazy_init: bool = False
+    daemonset_default_env: Mapping[str, str] = field(default_factory=dict)
+
+
+class MemcacheTransportRegistry:
+    """Pluggable Strategy & Plugin Registry for Memcache protocol capabilities (A2/A3/A5 -> A6/A7/A8)."""
+
+    _layers: dict[str, MemcacheTransportLayerSpec] = {}
+    _loaded_plugins: set[str] = set()
+
+    @classmethod
+    def register(cls, spec: MemcacheTransportLayerSpec) -> MemcacheTransportLayerSpec:
+        cls._layers[spec.layer.strip().lower()] = spec
+        return spec
+
+    @classmethod
+    def register_from_dict(cls, raw: Mapping[str, Any]) -> MemcacheTransportLayerSpec:
+        spec = MemcacheTransportLayerSpec(
+            layer=str(raw["layer"]).strip().lower(),
+            host_only=bool(raw.get("host_only", False)),
+            supports_lazy_init=bool(raw.get("supports_lazy_init", False)),
+            daemonset_default_env={str(k): str(v) for k, v in (raw.get("daemonset_default_env") or {}).items()},
+        )
+        return cls.register(spec)
+
+    @classmethod
+    def discover_plugins(cls) -> None:
+        plugin_dir = Path(__file__).with_name("transport_plugins")
+        if not plugin_dir.is_dir():
+            return
+        for mod_info in pkgutil.iter_modules([str(plugin_dir)]):
+            if mod_info.name.startswith("_") or mod_info.name in cls._loaded_plugins:
+                continue
+            cls._loaded_plugins.add(mod_info.name)
+            if __package__:
+                importlib.import_module(f"{__package__}.transport_plugins.{mod_info.name}")
+            else:
+                mod_file = plugin_dir / f"{mod_info.name}.py"
+                spec = importlib.util.spec_from_file_location(f"_vllm_mmc_tp_{mod_info.name}", mod_file)
+                if spec and spec.loader:
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = module
+                    spec.loader.exec_module(module)
+
+    @classmethod
+    def load_env_extensions(cls, env: Mapping[str, str] | None = None) -> None:
+        raw = (os.environ if env is None else env).get("VLLM_ASCEND_EXTRA_MMC_TRANSPORTS_JSON", "").strip()
+        if not raw:
+            return
+        items = json.loads(raw)
+        if isinstance(items, Mapping):
+            items = [items]
+        for item in items:
+            if isinstance(item, Mapping):
+                cls.register_from_dict(item)
+
+    @classmethod
+    def analyze_protocol(cls, protocol: str | None, *, apply_daemonset_env: bool = False) -> tuple[bool, bool]:
+        """Return ``(is_host_only, supports_lazy_init)`` and optionally apply DaemonSet fabric defaults."""
+        cls.discover_plugins()
+        cls.load_env_extensions()
+        if not protocol:
+            return False, False
+        parts = [part.strip().lower() for part in protocol.split(":") if part.strip()]
+        if not parts:
+            return False, False
+        specs = [cls._layers.get(part) for part in parts]
+        if apply_daemonset_env:
+            for spec in specs:
+                if spec is not None:
+                    for key, val in spec.daemonset_default_env.items():
+                        os.environ.setdefault(key, val)
+        is_host_only = all(spec is not None and spec.host_only for spec in specs)
+        non_shm_specs = [spec for part, spec in zip(parts, specs) if part != "host_shm"]
+        supports_lazy = bool(non_shm_specs) and all(
+            spec is not None and spec.supports_lazy_init for spec in non_shm_specs
+        )
+        return is_host_only, supports_lazy
+
+
+def register_memcache_transport_layer(spec: MemcacheTransportLayerSpec) -> MemcacheTransportLayerSpec:
+    return MemcacheTransportRegistry.register(spec)
+
+
+# Built-in Base Protocol Layers (A2 RoCE / Host TCP / SHM / A3 Device SDMA)
+register_memcache_transport_layer(MemcacheTransportLayerSpec(layer="host_shm", host_only=True))
+register_memcache_transport_layer(MemcacheTransportLayerSpec(layer="host_rdma", host_only=True))
+register_memcache_transport_layer(MemcacheTransportLayerSpec(layer="host_tcp", host_only=True))
+register_memcache_transport_layer(
+    MemcacheTransportLayerSpec(layer="device_sdma", host_only=False, supports_lazy_init=True)
+)
+register_memcache_transport_layer(MemcacheTransportLayerSpec(layer="device_rdma", host_only=False))
+
+
+def _configure_daemonset_proxy_env() -> bool:
+    """Configure vLLM worker as a 0-DRAM proxy client when attached to a host-resident DaemonSet KV pool."""
+    if os.getenv("MMC_LOCAL_SERVICE_MODE", "").strip().lower() != "daemonset":
+        return False
+    # Force 0 DRAM contribution in engine workers so Ascend/memcache derives SMEM_BM_FLAG_CREATE_FOR_PROXY
+    # and disables worker-side UBSIO SSD initialization (owned exclusively by the host DaemonSet).
+    os.environ["MMC_LOCAL_SERVICE_DRAM_SIZE"] = "0"
+    os.environ.setdefault("MMC_LOCAL_SERVICE_ROLE", "writer")
+    node_identity = (os.getenv("NODE_NAME") or os.getenv("HOST_IP") or "").strip()
+    if node_identity:
+        os.environ.setdefault("MMC_LOCAL_SERVICE_BACKEND_ID", node_identity)
+    return True
 
 
 def require_hisparse_host_tcp() -> None:
@@ -290,15 +411,26 @@ class MemcacheBackend(Backend):
     ):
         _inject_device_ub_qos(extra_config)
         _validate_device_ub_qos()
-        self.device_id = torch.npu.current_device() if device_id is None else device_id
+        self._daemonset_mode = _configure_daemonset_proxy_env()
+        protocol = _get_memcache_protocol() if os.getenv("MMC_LOCAL_CONFIG_PATH") else None
+        self._host_only_protocol, can_lazy_init = MemcacheTransportRegistry.analyze_protocol(
+            protocol, apply_daemonset_env=self._daemonset_mode
+        )
+        if device_id is not None:
+            self.device_id = device_id
+        elif self._host_only_protocol:
+            self.device_id = 0
+        else:
+            self.device_id = torch.npu.current_device()
         self._init_bm = init_bm
-        self._lazy_init = lazy_init and _get_memcache_protocol() == "device_sdma"
+        self._lazy_init = lazy_init and can_lazy_init
 
         self.store: Any | None = None
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
         self._pending_buffers: tuple[list[int], list[int], bool] | None = None
         self._checked_buffer_sizes: dict[int, int] = {}
+        self._registered_buffers: dict[int, int] = {}
 
         if not self._lazy_init:
             self.store = self._setup_store()
@@ -306,6 +438,15 @@ class MemcacheBackend(Backend):
 
     def close(self) -> None:
         if self.store is not None:
+            # In disaggregated DaemonSet mode, explicitly release worker GVA buffer mappings before
+            # closing the client handle so Engine Pod restarts never leak /dev/shm slots or disturb
+            # the shared /dev/davinci0 DMA context owned by the host DaemonSet.
+            for ptr, size in list(self._registered_buffers.items()):
+                try:
+                    self.store.unregister_buffer(ptr, size)
+                except Exception:
+                    logger.debug("Ignoring buffer unregister error during close for ptr=%s size=%s", ptr, size)
+            self._registered_buffers.clear()
             self.store.close()
             self.store = None
             self._store_initialized = False
@@ -334,9 +475,8 @@ class MemcacheBackend(Backend):
                 "to run vLLM with MemcacheConnector."
             ) from e
 
-        # Scheduler clients are metadata-only. Binding them with set_device()
-        # creates an otherwise unnecessary EngineCore NPU context.
-        if self._init_bm:
+        # Scheduler clients and zero-NPU host_rdma/host_shm proxies do not need an NPU device context.
+        if self._init_bm and not self._host_only_protocol:
             self.set_device()
         store = DistributedObjectStore()
 
@@ -440,8 +580,10 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         for ptr, size in zip(ptrs, sizes):
             result = self.store.unregister_buffer(ptr, size)
-            if result == 0 and self._checked_buffer_sizes.get(ptr) == size:
-                del self._checked_buffer_sizes[ptr]
+            if result == 0:
+                self._registered_buffers.pop(ptr, None)
+                if self._checked_buffer_sizes.get(ptr) == size:
+                    del self._checked_buffer_sizes[ptr]
 
     def _register_buffers_if_needed(self):
         if self._pending_buffers is None or not self._store_initialized:
@@ -451,6 +593,7 @@ class MemcacheBackend(Backend):
         if not check_result:
             for ptr, size in zip(ptrs, sizes):
                 self.store.register_buffer(ptr, size)
+                self._registered_buffers[ptr] = size
             self._pending_buffers = None
             return
 
@@ -482,6 +625,7 @@ class MemcacheBackend(Backend):
             raise
         else:
             self._checked_buffer_sizes.update(registered)
+            self._registered_buffers.update(registered)
         finally:
             self._pending_buffers = None
 
